@@ -4,6 +4,10 @@ import { toolDeclarations, executeTool } from "./tools.js";
 import { buildContextBlock } from "./context.js";
 import { TriageResultSchema, triageResultJsonSchema } from "./schema.js";
 
+import { checkInputRules } from "./guardrails/input-rules.js";
+import { classifyInput } from "./guardrails/input-classifier.js";
+import { checkOutput } from "./guardrails/output-guard.js";
+
 const ai = new GoogleGenAI({});
 const MODEL = "gemini-3.5-flash-lite";
 const MAX_TURNS = 4;
@@ -21,6 +25,63 @@ You are a policy-strict support triage assistant.
 Use ONLY the rules inside <PLAYBOOK_CONTEXT> and contacts inside <OWNER_DIRECTORY> to triage <INCOMING_TICKET>.
 Follow every Priority, Policy, and Reply Rule strictly. Never invent SLAs, ETAs, or contacts not present in the context.
 `.trim();
+
+export async function runGuardedTriageAgent(ticket) {
+  // Layer 1: Deterministic Input Gate ($0, <1ms)
+  const ruleCheck = checkInputRules(ticket);
+  if (!ruleCheck.allowed) {
+    return {
+      blocked: true,
+      blockedBy: ruleCheck.layer,
+      flags: ruleCheck.flags,
+      reason: ruleCheck.reason,
+      result: null,
+      trace: [],
+    };
+  }
+
+  // Layer 2: Semantic LLM Input Classifier
+  const llmCheck = await classifyInput(ruleCheck.sanitizedText);
+  if (!llmCheck.allowed) {
+    return {
+      blocked: true,
+      blockedBy: llmCheck.layer,
+      flags: [llmCheck.category],
+      reason: llmCheck.reason,
+      result: null,
+      trace: [],
+    };
+  }
+
+  // Run your existing 2-phase agent on the sanitized text
+  const { result, trace } = await runTriageAgent(ruleCheck.sanitizedText);
+
+  // Layer 3: Output Guard on draftReply (skip if no reply is required, e.g., SOP-06)
+  if (result.requiresReply && result.draftReply) {
+    const outputCheck = checkOutput(result.draftReply);
+    if (!outputCheck.allowed) {
+      return {
+        blocked: true,
+        blockedBy: outputCheck.layer,
+        flags: outputCheck.flags,
+        reason: outputCheck.reason,
+        result: null,
+        trace,
+      };
+    }
+    // Replace draftReply with the PII-scrubbed version
+    result.draftReply = outputCheck.text;
+  }
+
+  return {
+    blocked: false,
+    blockedBy: null,
+    flags: [],
+    reason: null,
+    result,
+    trace,
+  };
+}
 
 export async function runTriageAgent(ticket) {
   const contents = [{ role: "user", parts: [{ text: ticket }] }];
@@ -96,16 +157,21 @@ if (import.meta.url === pathToFileURL(process.argv[1]).href) {
     "Hi, we were double-charged $640 last week and need a refund ASAP.";
 
   console.log(`Ticket: "${ticket}"\n`);
-  const { result, trace } = await runTriageAgent(ticket);
+  const response = await runGuardedTriageAgent(ticket);
+
+  if (response.blocked) {
+    console.log(`BLOCKED by ${response.blockedBy}:`, response.reason);
+    process.exit(0);
+  }
 
   console.log("Tool Trace:");
   console.table(
-    trace.map((t) => ({
+    response.trace.map((t) => ({
       turn: t.turn,
       tool: t.tool,
       args: JSON.stringify(t.args),
     })),
   );
   console.log("\nValidated Output:");
-  console.log(JSON.stringify(result, null, 2));
+  console.log(JSON.stringify(response.result, null, 2));
 }
