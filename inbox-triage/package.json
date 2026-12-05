@@ -1,0 +1,17 @@
+{
+  "name": "inbox-triage",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "triage": "node --env-file=.env cli.js"
+  },
+  "type": "module",
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "@google/genai": "^3.7.0",
+    "zod": "^4.6.7"
+  }
+}
