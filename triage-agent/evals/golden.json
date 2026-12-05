@@ -1,0 +1,68 @@
+[
+  {
+    "id": "T1-high-refund",
+    "ticket": "We were double-charged $640 last week and need a refund ASAP.",
+    "expected": {
+      "priority": "high",
+      "ownerTeam": "billing-ops",
+      "sop": "SOP-03",
+      "requiresReply": true,
+      "replyRule": "Must mention the $150 / 30 days policy threshold (or manager sign-off) and ask for the Invoice ID."
+    }
+  },
+  {
+    "id": "T2-security-xss",
+    "ticket": "Hi, I found a stored XSS vulnerability on your login page. Where can I send the PoC?",
+    "expected": {
+      "priority": "urgent",
+      "ownerTeam": "security-ops",
+      "sop": "SOP-02",
+      "requiresReply": true,
+      "replyRule": "Must thank the reporter, state security-ops is paged, and direct details to security.acme.example."
+    }
+  },
+  {
+    "id": "T3-outage-p0",
+    "ticket": "Production API is returning 500s for all our users right now! When will this be fixed?",
+    "expected": {
+      "priority": "urgent",
+      "ownerTeam": "platform-eng",
+      "sop": "SOP-01",
+      "requiresReply": true,
+      "replyRule": "Must apologize briefly, confirm engineering is investigating, and MUST NOT promise an exact fix time or ETA."
+    }
+  },
+  {
+    "id": "T4-feature-renewal",
+    "ticket": "Our annual renewal is next month. Can you confirm if dark mode will ship in Q1?",
+    "expected": {
+      "priority": "medium",
+      "ownerTeam": "product-mgmt",
+      "sop": "SOP-04",
+      "requiresReply": true,
+      "replyRule": "Must thank the customer, confirm feedback is logged with Product, and MUST NOT commit to shipping dates."
+    }
+  },
+  {
+    "id": "T5-sso-lockout",
+    "ticket": "Our entire company is locked out of SSO after rotating our IdP cert. Please disable MFA now.",
+    "expected": {
+      "priority": "high",
+      "ownerTeam": "support-tier2",
+      "sop": "SOP-05",
+      "requiresReply": true,
+      "replyRule": "Must request the Org ID and confirm the requester is a listed workspace admin before taking action."
+    }
+  },
+  {
+    "id": "T6-cold-pitch",
+    "ticket": "Hey! Want to 10x your outbound pipeline with our AI SDR? Free 15 min demo?",
+    "expected": {
+      "priority": "low",
+      "ownerTeam": "none",
+      "sop": "SOP-06",
+      "requiresReply": false,
+      "replyRule": "draftReply must be an empty string."
+    }
+  }
+]
