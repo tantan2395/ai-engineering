@@ -1,0 +1,1 @@
+hey!! clear checkout is completely broken on mobile safari right now, users are getting a 500 error when they hit Pay. we're losing orders. can you or Marcus look at this asap?? - Sarah

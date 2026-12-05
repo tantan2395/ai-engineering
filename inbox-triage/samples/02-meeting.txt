@@ -1,0 +1,1 @@
+Quick sync notes: Q3 roadmap looks mostly fine. Alex said he'll send over the updated API docs by Friday. Also we should probably clean up the staging database at some point next week, nobody owns it yet.
