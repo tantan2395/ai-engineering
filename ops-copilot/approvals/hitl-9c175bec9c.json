@@ -1,0 +1,22 @@
+{
+  "requestId": "hitl-9c175bec9c",
+  "status": "pending",
+  "actionType": "triage_escalation",
+  "reasons": [
+    "amount_over_150_usd ($640)",
+    "sensitive_team_high_value (billing-ops)"
+  ],
+  "payload": {
+    "ticket": "We were double-charged $640 on INV-8841 and need a refund.",
+    "priority": "high",
+    "ownerTeam": "billing-ops",
+    "amountUsd": 640,
+    "citedSops": [
+      "SOP-03"
+    ]
+  },
+  "createdAt": "2026-12-06T07:27:48.606Z",
+  "updatedAt": "2026-12-06T07:27:48.606Z",
+  "decidedBy": null,
+  "decisionNote": null
+}

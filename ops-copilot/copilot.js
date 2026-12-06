@@ -8,6 +8,7 @@ import { checkOutput } from "./guardrails/output-guard.js";
 import { buildContextBlock } from "./context.js";
 import { TriageResultSchema, triageResultJsonSchema } from "./schema.js";
 import { createOpsMcpClient } from "./mcp/client.js";
+import { evaluateHitlGate, createApprovalCheckpoint } from "./hitl.js";
 
 const ai = new GoogleGenAI({});
 const MODEL = "gemini-3.5-flash-lite";
@@ -27,6 +28,16 @@ You are a policy-strict support triage assistant.
 Use ONLY the rules inside <PLAYBOOK_CONTEXT> and contacts inside <OWNER_DIRECTORY> to triage <INCOMING_TICKET>.
 Follow every Priority, Policy, and Reply Rule strictly. Never invent SLAs, ETAs, or contacts not present in the context.
 `.trim();
+
+function extractAmountUsd(ticketText, attachment) {
+  if (typeof attachment?.amountUsd === "number") {
+    return attachment.amountUsd;
+  }
+  const match = String(ticketText || "").match(
+    /\$\s*([0-9]+(?:\.[0-9]{1,2})?)/,
+  );
+  return match ? Number(match[1]) : null;
+}
 
 export async function runOpsCopilot(rawTicket, { attachmentPath = null } = {}) {
   const tracer = createTracer("ops-copilot");
@@ -179,12 +190,41 @@ export async function runOpsCopilot(rawTicket, { attachmentPath = null } = {}) {
       finalResult.draftReply = outputCheck.text;
     }
 
+    const amountUsd = extractAmountUsd(ruleCheck.sanitizedText, attachment);
+    const hitlVerdict = await tracer.span("hitl_gate", () =>
+      evaluateHitlGate({
+        priority: finalResult.priority,
+        ownerTeam: finalResult.ownerTeam,
+        amountUsd,
+      }),
+    );
+
+    let approvalCheckpoint = null;
+    if (hitlVerdict.requiresApproval) {
+      approvalCheckpoint = await createApprovalCheckpoint({
+        actionType: "triage_escalation",
+        reasons: hitlVerdict.reasons,
+        payload: {
+          ticket: ruleCheck.sanitizedText,
+          priority: finalResult.priority,
+          ownerTeam: finalResult.ownerTeam,
+          amountUsd,
+          citedSops: finalResult.citedSops,
+        },
+      });
+    }
+
     return {
       blocked: false,
       blockedBy: null,
       reason: null,
       attachment,
       result: finalResult,
+      hitl: {
+        requiresApproval: hitlVerdict.requiresApproval,
+        reasons: hitlVerdict.reasons,
+        checkpoint: approvalCheckpoint,
+      },
       trace: toolTrace,
       tracer,
     };
@@ -227,6 +267,12 @@ if (import.meta.url === pathToFileURL(process.argv[1]).href) {
     );
     console.log("\nValidated Output:");
     console.log(JSON.stringify(out.result, null, 2));
+  }
+
+  if (out.hitl?.requiresApproval) {
+    console.log(
+      `\n[HITL PAUSED] Approval required (${out.hitl.reasons.join(", ")}) -> checkpoint: ${out.hitl.checkpoint.requestId} (${out.hitl.checkpoint.status})`,
+    );
   }
 
   out.tracer.printTable();

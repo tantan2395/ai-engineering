@@ -45,14 +45,16 @@ async function readJsonBody(req, maxBytes = 64 * 1024) {
   try {
     return JSON.parse(raw);
   } catch {
-    throw Object.assign(new Error("Malformed JSON payload"), { statusCode: 400 });
+    throw Object.assign(new Error("Malformed JSON payload"), {
+      statusCode: 400,
+    });
   }
 }
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(
     req.url || "/",
-    `http://${req.headers.host || `${HOST}:${PORT}`}`
+    `http://${req.headers.host || `${HOST}:${PORT}`}`,
   );
 
   // Health probe
@@ -86,13 +88,15 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 400, {
         ok: false,
         error: "Invalid webhook payload",
-        issues: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`),
+        issues: parsed.error.issues.map(
+          (i) => `${i.path.join(".")}: ${i.message}`,
+        ),
       });
     }
 
     const { ticket, attachmentPath, source, externalId } = parsed.data;
     console.log(
-      `[webhook] Received event source=${source} externalId=${externalId || "none"}`
+      `[webhook] Received event source=${source} externalId=${externalId || "none"}`,
     );
 
     const out = await runOpsCopilot(ticket, {
@@ -110,6 +114,29 @@ const server = http.createServer(async (req, res) => {
         reason: out.reason,
         source,
         externalId: externalId || null,
+        traceId: summary.runId,
+        tracePath,
+        totals: summary.totals,
+      });
+    }
+
+    if (
+      out.hitl?.requiresApproval &&
+      out.hitl.checkpoint?.status === "pending"
+    ) {
+      return sendJson(res, 202, {
+        ok: true,
+        status: "pending_approval",
+        blocked: false,
+        source,
+        externalId: externalId || null,
+        hitl: {
+          requestId: out.hitl.checkpoint.requestId,
+          reasons: out.hitl.reasons,
+          approvalStatus: out.hitl.checkpoint.status,
+        },
+        result: out.result,
+        toolTrace: out.trace,
         traceId: summary.runId,
         tracePath,
         totals: summary.totals,
@@ -139,6 +166,6 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(PORT, HOST, () => {
   console.log(
-    `ops-copilot webhook listening on http://${HOST}:${PORT}/webhook/ticket (MCP_TRANSPORT=${process.env.MCP_TRANSPORT})`
+    `ops-copilot webhook listening on http://${HOST}:${PORT}/webhook/ticket (MCP_TRANSPORT=${process.env.MCP_TRANSPORT})`,
   );
 });
