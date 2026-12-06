@@ -5,9 +5,9 @@ import { extractAttachment, mergeTicketWithAttachment } from "./ingest.js";
 import { checkInputRules } from "./guardrails/input-rules.js";
 import { classifyInput } from "./guardrails/input-classifier.js";
 import { checkOutput } from "./guardrails/output-guard.js";
-import { toolDeclarations, executeTool } from "./tools.js";
 import { buildContextBlock } from "./context.js";
 import { TriageResultSchema, triageResultJsonSchema } from "./schema.js";
+import { createOpsMcpClient } from "./mcp/client.js";
 
 const ai = new GoogleGenAI({});
 const MODEL = "gemini-3.5-flash-lite";
@@ -73,114 +73,124 @@ export async function runOpsCopilot(rawTicket, { attachmentPath = null } = {}) {
     };
   }
 
-  // 4. Phase A: Bounded Agentic Tool Loop (now powered by Hybrid RAG!)
-  const contents = [
-    { role: "user", parts: [{ text: ruleCheck.sanitizedText }] },
-  ];
-  const collectedSops = [];
-  const collectedOwners = [];
+  const mcp = await createOpsMcpClient();
   const toolTrace = [];
 
-  for (let turn = 1; turn <= MAX_TURNS; turn++) {
-    const response = await tracer.span(
-      `agent_turn_${turn}`,
-      async (recordUsage) => {
-        const res = await ai.models.generateContent({
-          model: MODEL,
-          contents,
-          config: {
-            systemInstruction: RESEARCH_SYSTEM_PROMPT,
-            tools: [{ functionDeclarations: toolDeclarations }],
-          },
-        });
-        recordUsage(res.usageMetadata, MODEL);
-        return res;
-      },
-    );
+  try {
+    const toolDeclarations = await mcp.getGeminiFunctionDeclarations();
 
-    const calls = response.functionCalls;
-    if (!calls || calls.length === 0) break;
+    // 4. Phase A: Bounded Agentic Tool Loop (now powered by Hybrid RAG!)
+    const contents = [
+      { role: "user", parts: [{ text: ruleCheck.sanitizedText }] },
+    ];
+    const collectedSops = [];
+    const collectedOwners = [];
 
-    contents.push(response.candidates[0].content);
-
-    const responseParts = [];
-    for (const call of calls) {
-      const result = await tracer.span(`tool_${call.name}`, () =>
-        executeTool(call.name, call.args),
+    for (let turn = 1; turn <= MAX_TURNS; turn++) {
+      const response = await tracer.span(
+        `agent_turn_${turn}`,
+        async (recordUsage) => {
+          const res = await ai.models.generateContent({
+            model: MODEL,
+            contents,
+            config: {
+              systemInstruction: RESEARCH_SYSTEM_PROMPT,
+              tools: [{ functionDeclarations: toolDeclarations }],
+            },
+          });
+          recordUsage(res.usageMetadata, MODEL);
+          return res;
+        },
       );
-      toolTrace.push({ turn, tool: call.name, args: call.args });
 
-      if (call.name === "search_playbook" && result.results) {
-        collectedSops.push(...result.results);
-      } else if (call.name === "lookup_owner" && result.found) {
-        collectedOwners.push(result);
+      const calls = response.functionCalls;
+      if (!calls || calls.length === 0) break;
+
+      contents.push(response.candidates[0].content);
+
+      const responseParts = [];
+      for (const call of calls) {
+        const result = await tracer.span(`tool_${call.name}`, () =>
+          mcp.callMcpTool(call.name, call.args),
+        );
+        toolTrace.push({ turn, tool: call.name, args: call.args });
+
+        if (call.name === "search_playbook" && result.results) {
+          collectedSops.push(...result.results);
+        } else if (call.name === "lookup_owner" && result.found) {
+          collectedOwners.push(result);
+        }
+
+        responseParts.push({
+          functionResponse: { name: call.name, response: result },
+        });
       }
 
-      responseParts.push({
-        functionResponse: { name: call.name, response: result },
-      });
+      contents.push({ role: "user", parts: responseParts });
     }
 
-    contents.push({ role: "user", parts: responseParts });
-  }
-
-  // 5. Context Programming
-  const contextBlock = await tracer.span("context_assembly", () =>
-    buildContextBlock({
-      ticket: ruleCheck.sanitizedText,
-      sops: collectedSops,
-      owners: collectedOwners,
-    }),
-  );
-
-  // 6. Phase B: Schema-Strict Synthesis
-  const finalResult = await tracer.span("synthesis", async (recordUsage) => {
-    const res = await ai.models.generateContent({
-      model: MODEL,
-      contents: contextBlock,
-      config: {
-        systemInstruction: SYNTHESIS_SYSTEM_PROMPT,
-        responseMimeType: "application/json",
-        responseJsonSchema: triageResultJsonSchema,
-      },
-    });
-    recordUsage(res.usageMetadata, MODEL);
-
-    const validation = TriageResultSchema.safeParse(JSON.parse(res.text));
-    if (!validation.success) {
-      throw new Error(`Schema validation failed: ${validation.error.message}`);
-    }
-    return validation.data;
-  });
-
-  // 7. Layer 3: Output Guard (skip if requiresReply is false)
-  if (finalResult.requiresReply && finalResult.draftReply) {
-    const outputCheck = await tracer.span("guardrail_l3", () =>
-      checkOutput(finalResult.draftReply),
+    // 5. Context Programming
+    const contextBlock = await tracer.span("context_assembly", () =>
+      buildContextBlock({
+        ticket: ruleCheck.sanitizedText,
+        sops: collectedSops,
+        owners: collectedOwners,
+      }),
     );
-    if (!outputCheck.allowed) {
-      return {
-        blocked: true,
-        blockedBy: outputCheck.layer,
-        reason: outputCheck.reason,
-        attachment,
-        result: null,
-        trace: toolTrace,
-        tracer,
-      };
-    }
-    finalResult.draftReply = outputCheck.text;
-  }
 
-  return {
-    blocked: false,
-    blockedBy: null,
-    reason: null,
-    attachment,
-    result: finalResult,
-    trace: toolTrace,
-    tracer,
-  };
+    // 6. Phase B: Schema-Strict Synthesis
+    const finalResult = await tracer.span("synthesis", async (recordUsage) => {
+      const res = await ai.models.generateContent({
+        model: MODEL,
+        contents: contextBlock,
+        config: {
+          systemInstruction: SYNTHESIS_SYSTEM_PROMPT,
+          responseMimeType: "application/json",
+          responseJsonSchema: triageResultJsonSchema,
+        },
+      });
+      recordUsage(res.usageMetadata, MODEL);
+
+      const validation = TriageResultSchema.safeParse(JSON.parse(res.text));
+      if (!validation.success) {
+        throw new Error(
+          `Schema validation failed: ${validation.error.message}`,
+        );
+      }
+      return validation.data;
+    });
+
+    // 7. Layer 3: Output Guard (skip if requiresReply is false)
+    if (finalResult.requiresReply && finalResult.draftReply) {
+      const outputCheck = await tracer.span("guardrail_l3", () =>
+        checkOutput(finalResult.draftReply),
+      );
+      if (!outputCheck.allowed) {
+        return {
+          blocked: true,
+          blockedBy: outputCheck.layer,
+          reason: outputCheck.reason,
+          attachment,
+          result: null,
+          trace: toolTrace,
+          tracer,
+        };
+      }
+      finalResult.draftReply = outputCheck.text;
+    }
+
+    return {
+      blocked: false,
+      blockedBy: null,
+      reason: null,
+      attachment,
+      result: finalResult,
+      trace: toolTrace,
+      tracer,
+    };
+  } finally {
+    await mcp.close();
+  }
 }
 
 // CLI Runner: node --env-file=.env copilot.js "Ticket text" [--file path/to/img.png]

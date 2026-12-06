@@ -6,7 +6,7 @@ import { createTracer } from "./tracer.js";
 import { extractAttachment, mergeTicketWithAttachment } from "./ingest.js";
 import { checkInputRules } from "./guardrails/input-rules.js";
 import { classifyInput } from "./guardrails/input-classifier.js";
-import { toolDeclarations, executeTool } from "./tools.js";
+import { createOpsMcpClient } from "./mcp/client.js";
 import { buildContextBlock } from "./context.js";
 import {
   loadMemory,
@@ -88,116 +88,129 @@ async function handleTurn({
     "</USER_MESSAGE>",
   ].join("\n");
 
-  const contents = [{ role: "user", parts: [{ text: researchPrompt }] }];
-  const collectedSops = [];
-  const collectedOwners = [];
+  const mcp = await createOpsMcpClient();
 
-  for (let turn = 1; turn <= MAX_TURNS; turn++) {
-    const res = await tracer.span(`agent_turn_${turn}`, async (recordUsage) => {
-      const out = await ai.models.generateContent({
-        model: MODEL,
-        contents,
-        config: {
-          systemInstruction: RESEARCH_SYSTEM_PROMPT,
-          tools: [{ functionDeclarations: toolDeclarations }],
+  try {
+    const toolDeclarations = await mcp.getGeminiFunctionDeclarations();
+
+    const contents = [{ role: "user", parts: [{ text: researchPrompt }] }];
+    const collectedSops = [];
+    const collectedOwners = [];
+
+    for (let turn = 1; turn <= MAX_TURNS; turn++) {
+      const res = await tracer.span(
+        `agent_turn_${turn}`,
+        async (recordUsage) => {
+          const out = await ai.models.generateContent({
+            model: MODEL,
+            contents,
+            config: {
+              systemInstruction: RESEARCH_SYSTEM_PROMPT,
+              tools: [{ functionDeclarations: toolDeclarations }],
+            },
+          });
+          recordUsage(out.usageMetadata, MODEL);
+          return out;
         },
-      });
-      recordUsage(out.usageMetadata, MODEL);
-      return out;
-    });
-
-    const calls = res.functionCalls;
-    if (!calls || calls.length === 0) break;
-
-    contents.push(res.candidates[0].content);
-    const responseParts = [];
-
-    for (const call of calls) {
-      const toolResult = await tracer.span(`tool_${call.name}`, () =>
-        executeTool(call.name, call.args),
       );
-      if (call.name === "search_playbook" && toolResult.results) {
-        collectedSops.push(...toolResult.results);
-      } else if (call.name === "lookup_owner" && toolResult.found) {
-        collectedOwners.push(toolResult);
+
+      const calls = res.functionCalls;
+      if (!calls || calls.length === 0) break;
+
+      contents.push(res.candidates[0].content);
+      const responseParts = [];
+
+      for (const call of calls) {
+        const toolResult = await tracer.span(`tool_${call.name}`, () =>
+          mcp.callMcpTool(call.name, call.args),
+        );
+        if (call.name === "search_playbook" && toolResult.results) {
+          collectedSops.push(...toolResult.results);
+        } else if (call.name === "lookup_owner" && toolResult.found) {
+          collectedOwners.push(toolResult);
+        }
+        responseParts.push({
+          functionResponse: { name: call.name, response: toolResult },
+        });
       }
-      responseParts.push({
-        functionResponse: { name: call.name, response: toolResult },
-      });
+
+      contents.push({ role: "user", parts: responseParts });
     }
 
-    contents.push({ role: "user", parts: responseParts });
-  }
-
-  // 5. Context Programming + Live Streaming Reply
-  const baseContext = buildContextBlock({
-    ticket: cleanMessage,
-    sops: collectedSops,
-    owners: collectedOwners,
-  });
-
-  const contextSections = [
-    memoryBlock,
-    "",
-    historyBlock,
-    "",
-    "<USER_MESSAGE>",
-    cleanMessage,
-    "</USER_MESSAGE>",
-  ];
-
-  if (collectedSops.length > 0 || collectedOwners.length > 0) {
+    // 5. Context Programming + Live Streaming Reply
     const baseContext = buildContextBlock({
       ticket: cleanMessage,
       sops: collectedSops,
       owners: collectedOwners,
     });
-    contextSections.splice(4, 0, "", baseContext);
-  }
 
-  const fullStreamContext = contextSections.join("\n");
+    const contextSections = [
+      memoryBlock,
+      "",
+      historyBlock,
+      "",
+      "<USER_MESSAGE>",
+      cleanMessage,
+      "</USER_MESSAGE>",
+    ];
 
-  process.stdout.write("Assistant: ");
-  const streamRes = await tracer.span("stream_reply", async (recordUsage) => {
-    const out = await streamSupportReply(fullStreamContext, {
-      onToken: (token) => process.stdout.write(token),
-      onUsage: recordUsage,
+    if (collectedSops.length > 0 || collectedOwners.length > 0) {
+      const baseContext = buildContextBlock({
+        ticket: cleanMessage,
+        sops: collectedSops,
+        owners: collectedOwners,
+      });
+      contextSections.splice(4, 0, "", baseContext);
+    }
+
+    const fullStreamContext = contextSections.join("\n");
+
+    process.stdout.write("Assistant: ");
+    const streamRes = await tracer.span("stream_reply", async (recordUsage) => {
+      const out = await streamSupportReply(fullStreamContext, {
+        onToken: (token) => process.stdout.write(token),
+        onUsage: recordUsage,
+      });
+      return out;
     });
-    return out;
-  });
-  process.stdout.write("\n");
-  console.log(
-    `[ttft: ${streamRes.ttftMs}ms | total: ${streamRes.totalMs}ms | flags: ${streamRes.flags.join(",") || "none"}]\n`,
-  );
-
-  const finalReply = streamRes.blocked
-    ? "I couldn't complete that response safely. Please rephrase your request."
-    : streamRes.text;
-
-  // 6. Update Short-Term History + Auto-Compact + Update Long-Term Memory
-  appendTurn(convState, "user", cleanMessage);
-  appendTurn(convState, "assistant", finalReply);
-
-  const compactStatus = await tracer.span("context_compaction", (recordUsage) =>
-    compactIfNeeded(convState, {
-      maxRawMessages: 4,
-      keepRecent: 2,
-      onUsage: recordUsage,
-    }),
-  );
-  if (compactStatus.compacted) {
+    process.stdout.write("\n");
     console.log(
-      `[compacted ${compactStatus.compactedCount} older messages -> summary ready]\n`,
+      `[ttft: ${streamRes.ttftMs}ms | total: ${streamRes.totalMs}ms | flags: ${streamRes.flags.join(",") || "none"}]\n`,
     );
+
+    const finalReply = streamRes.blocked
+      ? "I couldn't complete that response safely. Please rephrase your request."
+      : streamRes.text;
+
+    // 6. Update Short-Term History + Auto-Compact + Update Long-Term Memory
+    appendTurn(convState, "user", cleanMessage);
+    appendTurn(convState, "assistant", finalReply);
+
+    const compactStatus = await tracer.span(
+      "context_compaction",
+      (recordUsage) =>
+        compactIfNeeded(convState, {
+          maxRawMessages: 4,
+          keepRecent: 2,
+          onUsage: recordUsage,
+        }),
+    );
+    if (compactStatus.compacted) {
+      console.log(
+        `[compacted ${compactStatus.compactedCount} older messages -> summary ready]\n`,
+      );
+    }
+
+    profile = await tracer.span("memory_update", (recordUsage) =>
+      updateMemoryFromTurn(userId, cleanMessage, finalReply, {
+        onUsage: recordUsage,
+      }),
+    );
+
+    return { reply: finalReply, profile };
+  } finally {
+    await mcp.close();
   }
-
-  profile = await tracer.span("memory_update", (recordUsage) =>
-    updateMemoryFromTurn(userId, cleanMessage, finalReply, {
-      onUsage: recordUsage,
-    }),
-  );
-
-  return { reply: finalReply, profile };
 }
 
 async function main() {
