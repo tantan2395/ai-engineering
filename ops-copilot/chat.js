@@ -8,7 +8,11 @@ import { checkInputRules } from "./guardrails/input-rules.js";
 import { classifyInput } from "./guardrails/input-classifier.js";
 import { toolDeclarations, executeTool } from "./tools.js";
 import { buildContextBlock } from "./context.js";
-import { loadMemory, updateMemoryFromTurn, formatMemoryBlock } from "./memory.js";
+import {
+  loadMemory,
+  updateMemoryFromTurn,
+  formatMemoryBlock,
+} from "./memory.js";
 import {
   createConversationState,
   appendTurn,
@@ -25,9 +29,9 @@ const RESEARCH_SYSTEM_PROMPT = `
 You are a support triage research agent in a live multi-turn chat.
 Use <USER_MEMORY>, <CONVERSATION_SUMMARY>, <RECENT_TURNS>, and the latest <USER_MESSAGE>:
 1. If the message needs policy/SOP rules, call search_playbook AT MOST ONCE with a concise query (include exact error/policy codes if present).
-2. If no specific SOP matches (SOP-00), call lookup_owner("support-tier1") and stop searching.
-3. Otherwise, if the SOP specifies an Owner Team other than "none", call lookup_owner for that team.
-4. Once you have the SOP and owner info—or if it's a simple follow-up already covered in context—stop calling tools and reply "READY".
+2. If no specific SOP matches (SOP-00), call lookup_owner("support-tier1") and stop calling tools immediately.
+3. Otherwise, if the SOP specifies an Owner Team other than "none", call lookup_owner for that team and stop calling tools immediately.
+4. If the question is already answered in <CONVERSATION_SUMMARY> or <RECENT_TURNS>, call NO tools and reply "READY".
 `.trim();
 
 async function handleTurn({
@@ -43,14 +47,14 @@ async function handleTurn({
   // 1. Optional mid-chat multimodal attachment
   if (attachmentPath) {
     const extracted = await tracer.span("multimodal_ingest", (recordUsage) =>
-      extractAttachment(attachmentPath, { onUsage: recordUsage })
+      extractAttachment(attachmentPath, { onUsage: recordUsage }),
     );
     workingMessage = mergeTicketWithAttachment(rawMessage, extracted);
   }
 
   // 2. Layer 1: Deterministic Input Gate
   const ruleCheck = await tracer.span("guardrail_l1", () =>
-    checkInputRules(workingMessage)
+    checkInputRules(workingMessage),
   );
   if (!ruleCheck.allowed) {
     const blockedMsg = `Blocked (${ruleCheck.reason}).`;
@@ -60,7 +64,7 @@ async function handleTurn({
 
   // 3. Layer 2: Semantic LLM Input Classifier
   const llmCheck = await tracer.span("guardrail_l2", () =>
-    classifyInput(ruleCheck.sanitizedText)
+    classifyInput(ruleCheck.sanitizedText),
   );
   if (!llmCheck.allowed) {
     const blockedMsg = `Blocked (${llmCheck.reason}).`;
@@ -110,7 +114,7 @@ async function handleTurn({
 
     for (const call of calls) {
       const toolResult = await tracer.span(`tool_${call.name}`, () =>
-        executeTool(call.name, call.args)
+        executeTool(call.name, call.args),
       );
       if (call.name === "search_playbook" && toolResult.results) {
         collectedSops.push(...toolResult.results);
@@ -132,9 +136,26 @@ async function handleTurn({
     owners: collectedOwners,
   });
 
-  const fullStreamContext = [memoryBlock, "", historyBlock, "", baseContext].join(
-    "\n"
-  );
+  const contextSections = [
+    memoryBlock,
+    "",
+    historyBlock,
+    "",
+    "<USER_MESSAGE>",
+    cleanMessage,
+    "</USER_MESSAGE>",
+  ];
+
+  if (collectedSops.length > 0 || collectedOwners.length > 0) {
+    const baseContext = buildContextBlock({
+      ticket: cleanMessage,
+      sops: collectedSops,
+      owners: collectedOwners,
+    });
+    contextSections.splice(4, 0, "", baseContext);
+  }
+
+  const fullStreamContext = contextSections.join("\n");
 
   process.stdout.write("Assistant: ");
   const streamRes = await tracer.span("stream_reply", async (recordUsage) => {
@@ -146,7 +167,7 @@ async function handleTurn({
   });
   process.stdout.write("\n");
   console.log(
-    `[ttft: ${streamRes.ttftMs}ms | total: ${streamRes.totalMs}ms | flags: ${streamRes.flags.join(",") || "none"}]\n`
+    `[ttft: ${streamRes.ttftMs}ms | total: ${streamRes.totalMs}ms | flags: ${streamRes.flags.join(",") || "none"}]\n`,
   );
 
   const finalReply = streamRes.blocked
@@ -162,18 +183,18 @@ async function handleTurn({
       maxRawMessages: 4,
       keepRecent: 2,
       onUsage: recordUsage,
-    })
+    }),
   );
   if (compactStatus.compacted) {
     console.log(
-      `[compacted ${compactStatus.compactedCount} older messages -> summary ready]\n`
+      `[compacted ${compactStatus.compactedCount} older messages -> summary ready]\n`,
     );
   }
 
   profile = await tracer.span("memory_update", (recordUsage) =>
     updateMemoryFromTurn(userId, cleanMessage, finalReply, {
       onUsage: recordUsage,
-    })
+    }),
   );
 
   return { reply: finalReply, profile };
@@ -192,10 +213,10 @@ async function main() {
 
   console.log(`=== ops-copilot v2 Chat (user: ${userId}) ===`);
   console.log(
-    `Loaded profile: name=${profile.name ?? "unknown"}, org=${profile.orgId ?? "unknown"}, tier=${profile.tier}`
+    `Loaded profile: name=${profile.name ?? "unknown"}, org=${profile.orgId ?? "unknown"}, tier=${profile.tier}`,
   );
   console.log(
-    "Commands: /attach <path> <message> | /memory | /trace | /exit\n"
+    "Commands: /attach <path> <message> | /memory | /trace | /exit\n",
   );
 
   try {

@@ -15,26 +15,32 @@ Use ONLY the facts in <USER_MEMORY>, <CONVERSATION_SUMMARY>, <RECENT_TURNS>, <PL
 
 export async function streamSupportReply(
   contextPrompt,
-  { onToken = null, onUsage = null, canaryToken = null } = {}
+  { onToken = null, onUsage = null, canaryToken = null, maxOutputTokens = 220 } = {},
 ) {
   const t0 = performance.now();
   let ttftMs = null;
   let fullText = "";
   let finalUsage = null;
+  let startedStream = false;
+
+  process.stdout.write("Assistant: Thinking...");
 
   const stream = await ai.models.generateContentStream({
     model: MODEL,
     contents: contextPrompt,
     config: {
       systemInstruction: STREAM_SYSTEM_PROMPT,
+      maxOutputTokens,
     },
   });
 
   for await (const chunk of stream) {
     const piece = chunk.text || "";
     if (piece) {
-      if (ttftMs === null) {
+      if (!startedStream) {
         ttftMs = Math.round(performance.now() - t0);
+        startedStream = true;
+        process.stdout.write("\r\x1b[KAssistant: ");
       }
       fullText += piece;
       if (onToken) onToken(piece);
@@ -42,6 +48,10 @@ export async function streamSupportReply(
     if (chunk.usageMetadata) {
       finalUsage = chunk.usageMetadata;
     }
+  }
+
+  if (!startedStream) {
+    process.stdout.write("\r\x1b[KAssistant: ");
   }
 
   const totalMs = Math.round(performance.now() - t0);
