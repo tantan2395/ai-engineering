@@ -1,10 +1,21 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { pathToFileURL } from "node:url";
+import {
+  createTtlCache,
+  makePlaybookCacheKey,
+  makeOwnerCacheKey,
+} from "../cache.js";
 
 export async function createOpsMcpClient({
   serverScript = "./mcp/server.js",
+  cacheTtlMs = 120_000,
 } = {}) {
+  const toolCache = createTtlCache({
+    defaultTtlMs: cacheTtlMs,
+    maxEntries: 200,
+  });
+
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: ["--env-file=.env", serverScript],
@@ -22,8 +33,18 @@ export async function createOpsMcpClient({
 
   const client = new Client(
     { name: "ops-copilot-client", version: "3.0.0" },
-    { capabilities: {} }
+    { capabilities: {} },
   );
+
+  function getCacheKey(name, args = {}) {
+    if (name === "search_playbook" && typeof args.query === "string") {
+      return makePlaybookCacheKey(args.query, args.topK ?? 2);
+    }
+    if (name === "lookup_owner" && typeof args.team === "string") {
+      return makeOwnerCacheKey(args.team);
+    }
+    return null;
+  }
 
   await client.connect(transport);
 
@@ -37,7 +58,26 @@ export async function createOpsMcpClient({
   }
 
   async function callMcpTool(name, args = {}) {
-    const res = await client.callTool({ name, arguments: args });
+    const cacheKey = getCacheKey(name, args);
+    if (cacheKey) {
+      const cached = toolCache.get(cacheKey);
+      if (cached.hit) {
+        return { ...cached.value, cacheHit: true };
+      }
+    }
+
+    let res;
+    try {
+      res = await client.callTool({ name, arguments: args });
+    } catch (err) {
+      return {
+        blocked: true,
+        cacheHit: false,
+        code: "MCP_CALL_ERROR",
+        reason: err?.message || String(err),
+      };
+    }
+
     const textPart = res.content?.find((c) => c.type === "text")?.text || "{}";
 
     let parsed;
@@ -50,11 +90,16 @@ export async function createOpsMcpClient({
     if (res.isError) {
       return {
         blocked: true,
+        cacheHit: false,
         ...parsed,
       };
     }
 
-    return parsed;
+    if (cacheKey) {
+      toolCache.set(cacheKey, parsed);
+    }
+
+    return { ...parsed, cacheHit: false };
   }
 
   async function close() {
@@ -75,7 +120,7 @@ if (import.meta.url === pathToFileURL(process.argv[1]).href) {
     const declarations = await mcp.getGeminiFunctionDeclarations();
     console.log(
       "Discovered MCP Tools:",
-      declarations.map((d) => d.name)
+      declarations.map((d) => d.name),
     );
 
     console.log("\n1. Allowed MCP call (lookup_owner -> billing-ops):");

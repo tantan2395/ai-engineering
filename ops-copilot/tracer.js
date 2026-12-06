@@ -1,15 +1,17 @@
 import { GoogleGenAI } from "@google/genai";
 import { mkdir, writeFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
+import { MODEL_RATES_PER_M } from "./router.js";
 
 // Approximate USD per 1M tokens (update anytime pricing changes)
 const MODEL_PRICING_PER_1M = {
-  "gemini-3.5-flash-lite": { input: 0.30, output: 2.50 },
+  "gemini-3.5-flash-lite": { input: 0.3, output: 2.5 },
   "gemini-embedding-001": { input: 0.15, output: 0.0 },
 };
 
 function estimateCostUsd(model, promptTokens = 0, outputTokens = 0) {
-  const rates = MODEL_PRICING_PER_1M[model];
+  const rates =
+    MODEL_RATES_PER_M[model] || MODEL_RATES_PER_M["gemini-3.5-flash-lite"];
   if (!rates) return 0;
   return (
     (promptTokens / 1_000_000) * rates.input +
@@ -61,17 +63,33 @@ export function createTracer(runName = "ops-copilot") {
     }
   }
 
+  function recordCacheHit(name, meta = {}) {
+    spans.push({
+      name,
+      status: "ok",
+      durationMs: 0,
+      model: "cache",
+      promptTokens: 0,
+      outputTokens: 0,
+      costUsd: 0,
+      cacheHit: true,
+      meta,
+    });
+  }
+
   function getSummary() {
     const totalDurationMs = spans.reduce((sum, s) => sum + s.durationMs, 0);
     const totalPromptTokens = spans.reduce((sum, s) => sum + s.promptTokens, 0);
     const totalOutputTokens = spans.reduce((sum, s) => sum + s.outputTokens, 0);
     const totalCostUsd = spans.reduce((sum, s) => sum + s.costUsd, 0);
+    const cacheHits = spans.filter((s) => s.cacheHit).length;
 
     return {
       runId,
       startedAt,
       totals: {
         spans: spans.length,
+        cacheHits,
         durationMs: totalDurationMs,
         promptTokens: totalPromptTokens,
         outputTokens: totalOutputTokens,
@@ -92,12 +110,13 @@ export function createTracer(runName = "ops-copilot") {
         inTok: s.promptTokens,
         outTok: s.outputTokens,
         costUsd: `$${s.costUsd.toFixed(6)}`,
-      }))
+      })),
     );
     console.log(
       `TOTAL: ${summary.totals.durationMs}ms | ` +
         `tokens: ${summary.totals.promptTokens} in / ${summary.totals.outputTokens} out | ` +
-        `est. cost: $${summary.totals.costUsd.toFixed(6)}`
+        `est. cost: $${summary.totals.costUsd.toFixed(6)} | ` +
+        `cache hits: ${summary.totals.cacheHits}`,
     );
   }
 
