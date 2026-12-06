@@ -1,5 +1,6 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { pathToFileURL } from "node:url";
 import {
   createTtlCache,
@@ -8,7 +9,9 @@ import {
 } from "../cache.js";
 
 export async function createOpsMcpClient({
+  transportMode = process.env.MCP_TRANSPORT || "stdio",
   serverScript = "./mcp/server.js",
+  serverUrl = process.env.MCP_HTTP_URL || "http://127.0.0.1:3001/mcp",
   cacheTtlMs = 120_000,
 } = {}) {
   const toolCache = createTtlCache({
@@ -16,23 +19,28 @@ export async function createOpsMcpClient({
     maxEntries: 200,
   });
 
-  const transport = new StdioClientTransport({
-    command: process.execPath,
-    args: ["--env-file=.env", serverScript],
-    stderr: "pipe",
-  });
-
-  if (transport.stderr) {
-    transport.stderr.on("data", (chunk) => {
-      const msg = chunk.toString().trim();
-      if (msg && !msg.includes("running on stdio")) {
-        console.error(`[mcp-server] ${msg}`);
-      }
+  let transport;
+  if (transportMode === "http") {
+    transport = new StreamableHTTPClientTransport(new URL(serverUrl));
+  } else {
+    transport = new StdioClientTransport({
+      command: process.execPath,
+      args: ["--env-file=.env", serverScript],
+      stderr: "pipe",
     });
+
+    if (transport.stderr) {
+      transport.stderr.on("data", (chunk) => {
+        const msg = chunk.toString().trim();
+        if (msg && !msg.includes("running on stdio")) {
+          console.error(`[mcp-server] ${msg}`);
+        }
+      });
+    }
   }
 
   const client = new Client(
-    { name: "ops-copilot-client", version: "3.0.0" },
+    { name: "ops-copilot-client", version: "3.2.0" },
     { capabilities: {} },
   );
 
@@ -107,16 +115,18 @@ export async function createOpsMcpClient({
   }
 
   return {
+    transportMode,
     getGeminiFunctionDeclarations,
     callMcpTool,
     close,
   };
 }
 
-// CLI smoke test: discovers tools & tests 1 allowed + 1 firewall-blocked call over MCP
+// CLI smoke test: supports both stdio (default) and MCP_TRANSPORT=http
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {
   const mcp = await createOpsMcpClient();
   try {
+    console.log(`Connected via transport: ${mcp.transportMode}`);
     const declarations = await mcp.getGeminiFunctionDeclarations();
     console.log(
       "Discovered MCP Tools:",
@@ -129,7 +139,13 @@ if (import.meta.url === pathToFileURL(process.argv[1]).href) {
     });
     console.log(JSON.stringify(allowedRes, null, 2));
 
-    console.log("\n2. Firewall-blocked MCP call (lookup_owner -> root-admin):");
+    console.log("\n2. Cached MCP call (lookup_owner -> billing-ops):");
+    const cachedRes = await mcp.callMcpTool("lookup_owner", {
+      team: "billing-ops",
+    });
+    console.log(JSON.stringify(cachedRes, null, 2));
+
+    console.log("\n3. Firewall-blocked MCP call (lookup_owner -> root-admin):");
     const blockedRes = await mcp.callMcpTool("lookup_owner", {
       team: "root-admin",
     });
