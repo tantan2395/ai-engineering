@@ -1,8 +1,8 @@
 import { pathToFileURL } from "node:url";
 
 export const MODELS = {
-  FAST: "gemini-2.5-flash-lite",
-  REASONING: "gemini-3.1-flash-lite",
+  FAST: "gemini-3.1-flash-lite",
+  REASONING: "gemini-3.5-flash-lite",
 };
 
 // Estimated USD per 1M tokens (verify against your AI Studio billing rates)
@@ -19,11 +19,16 @@ const COMPLEXITY_SIGNALS = [
 ];
 
 export function selectRoute(task, { text = "", sopCount = 0 } = {}) {
-  if (task === "classifier" || task === "memory" || task === "compaction") {
+  if (
+    task === "classifier" ||
+    task === "memory" ||
+    task === "compaction" ||
+    task === "research"
+  ) {
     return {
       model: MODELS.FAST,
       tier: "fast",
-      maxOutputTokens: task === "compaction" ? 300 : 256,
+      maxOutputTokens: task === "compaction" || task === "research" ? 300 : 256,
       reason: `Utility task (${task}) routed to fast tier`,
     };
   }

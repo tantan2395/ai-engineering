@@ -1,118 +1,54 @@
 import http from "node:http";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import {
-  evaluateToolCall,
-  SearchPlaybookArgsSchema,
-  LookupOwnerArgsSchema,
-} from "./firewall.js";
-import { searchPlaybook } from "../rag.js";
-import { lookupOwner } from "../tools.js";
+import { createOpsMcpServer } from "./server.js";
 
 const PORT = Number(process.env.MCP_HTTP_PORT || 3001);
 const HOST = process.env.MCP_HTTP_HOST || "127.0.0.1";
+const MCP_HTTP_SECRET = process.env.MCP_HTTP_SECRET || "";
+const MAX_BODY_BYTES = 64 * 1024;
 
-const FALLBACK_SOP = {
-  id: "SOP-00",
-  title: "SOP-00: General & Uncategorized Inquiries",
-  score: 0,
-  content: `## SOP-00: General & Uncategorized Inquiries
-- Priority: Classify as \`low\`.
-- Owner Team: \`support-tier1\`.
-- Reply Rule: Politely acknowledge the message, confirm it has been routed to Tier 1 Support for manual review, and ask for any clarifying details if needed.`,
-};
-
-function formatFirewallBlock(verdict) {
-  return {
-    content: [
-      {
-        type: "text",
-        text: JSON.stringify(
-          {
-            blocked: true,
-            code: verdict.code,
-            reason: verdict.reason,
-          },
-          null,
-          2
-        ),
-      },
-    ],
-    isError: true,
-  };
+function timingSafeSecretEqual(provided, expected) {
+  if (typeof provided !== "string" || typeof expected !== "string") {
+    return false;
+  }
+  const digestA = createHash("sha256").update(provided, "utf-8").digest();
+  const digestB = createHash("sha256").update(expected, "utf-8").digest();
+  return timingSafeEqual(digestA, digestB);
 }
 
-function formatJsonResult(payload) {
-  return {
-    content: [
-      {
-        type: "text",
-        text: JSON.stringify(payload, null, 2),
-      },
-    ],
-  };
+function extractBearerOrHeaderSecret(req) {
+  const headerSecret = req.headers["x-mcp-secret"];
+  if (typeof headerSecret === "string") return headerSecret;
+  const auth = req.headers.authorization;
+  if (typeof auth === "string" && auth.startsWith("Bearer ")) {
+    return auth.slice("Bearer ".length).trim();
+  }
+  return "";
 }
 
-function buildMcpServer() {
-  const server = new McpServer({
-    name: "ops-copilot-mcp-http",
-    version: "3.2.0",
-  });
-
-  server.registerTool(
-    "search_playbook",
-    {
-      description:
-        "Search the company SOP playbook for triage priority rules, SLAs, owner teams, and reply policies.",
-      inputSchema: SearchPlaybookArgsSchema.shape,
-    },
-    async ({ query, topK }) => {
-      const verdict = evaluateToolCall("search_playbook", { query, topK });
-      if (!verdict.allowed) {
-        return formatFirewallBlock(verdict);
-      }
-
-      const hits = await searchPlaybook(verdict.args.query, verdict.args.topK);
-      if (hits.length === 0) {
-        return formatJsonResult({
-          results: [FALLBACK_SOP],
-          noMatch: true,
-          note: "No specific SOP matched. Call lookup_owner for 'support-tier1' and stop searching.",
-        });
-      }
-
-      return formatJsonResult({ results: hits, noMatch: false });
-    }
-  );
-
-  server.registerTool(
-    "lookup_owner",
-    {
-      description:
-        "Look up the on-call lead, Slack channel, and escalation email for an allowlisted owner team.",
-      inputSchema: LookupOwnerArgsSchema.shape,
-    },
-    async ({ team }) => {
-      const verdict = evaluateToolCall("lookup_owner", { team });
-      if (!verdict.allowed) {
-        return formatFirewallBlock(verdict);
-      }
-
-      return formatJsonResult(lookupOwner(verdict.args.team));
-    }
-  );
-
-  return server;
-}
-
-async function readJsonBody(req) {
+async function readJsonBody(req, maxBytes = MAX_BODY_BYTES) {
   const chunks = [];
+  let total = 0;
+
   for await (const chunk of req) {
+    total += chunk.length;
+    if (total > maxBytes) {
+      throw Object.assign(new Error("Payload too large"), { statusCode: 413 });
+    }
     chunks.push(chunk);
   }
+
   const raw = Buffer.concat(chunks).toString("utf-8").trim();
   if (!raw) return undefined;
-  return JSON.parse(raw);
+
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw Object.assign(new Error("Malformed JSON payload"), {
+      statusCode: 400,
+    });
+  }
 }
 
 const httpServer = http.createServer(async (req, res) => {
@@ -130,9 +66,21 @@ const httpServer = http.createServer(async (req, res) => {
     return;
   }
 
+  if (MCP_HTTP_SECRET) {
+    const provided = extractBearerOrHeaderSecret(req);
+    if (!timingSafeSecretEqual(provided, MCP_HTTP_SECRET)) {
+      res.writeHead(401, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "Unauthorized MCP HTTP request." }));
+      return;
+    }
+  }
+
   try {
     const parsedBody = req.method === "POST" ? await readJsonBody(req) : undefined;
-    const server = buildMcpServer();
+    const server = createOpsMcpServer({
+      name: "ops-copilot-mcp-http",
+      version: "3.2.0",
+    });
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined, // stateless per-request mode
     });
@@ -147,7 +95,8 @@ const httpServer = http.createServer(async (req, res) => {
   } catch (err) {
     console.error("[mcp-http-server] Request error:", err);
     if (!res.headersSent) {
-      res.writeHead(400, { "Content-Type": "application/json" });
+      const status = err?.statusCode || 400;
+      res.writeHead(status, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: err?.message || "Bad MCP HTTP request" }));
     }
   }

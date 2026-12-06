@@ -4,14 +4,14 @@ import { createTracer } from "./tracer.js";
 import { extractAttachment, mergeTicketWithAttachment } from "./ingest.js";
 import { checkInputRules } from "./guardrails/input-rules.js";
 import { classifyInput } from "./guardrails/input-classifier.js";
-import { checkOutput } from "./guardrails/output-guard.js";
+import { checkOutput, createCanaryToken } from "./guardrails/output-guard.js";
 import { buildContextBlock } from "./context.js";
 import { TriageResultSchema, triageResultJsonSchema } from "./schema.js";
 import { createOpsMcpClient } from "./mcp/client.js";
 import { evaluateHitlGate, createApprovalCheckpoint } from "./hitl.js";
+import { selectRoute } from "./router.js";
 
 const ai = new GoogleGenAI({});
-const MODEL = "gemini-3.5-flash-lite";
 const MAX_TURNS = 4;
 
 const RESEARCH_SYSTEM_PROMPT = `
@@ -29,17 +29,31 @@ Use ONLY the rules inside <PLAYBOOK_CONTEXT> and contacts inside <OWNER_DIRECTOR
 Follow every Priority, Policy, and Reply Rule strictly. Never invent SLAs, ETAs, or contacts not present in the context.
 `.trim();
 
-function extractAmountUsd(ticketText, attachment) {
-  if (typeof attachment?.amountUsd === "number") {
+export function extractAmountUsd(ticketText, attachment) {
+  if (typeof attachment?.amountUsd === "number" && Number.isFinite(attachment.amountUsd)) {
     return attachment.amountUsd;
   }
-  const match = String(ticketText || "").match(
-    /\$\s*([0-9]+(?:\.[0-9]{1,2})?)/,
-  );
-  return match ? Number(match[1]) : null;
+  const matches = [
+    ...String(ticketText || "").matchAll(
+      /\$\s*((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)/g,
+    ),
+  ];
+  if (matches.length === 0) return null;
+  const amounts = matches
+    .map((m) => Number(m[1].replace(/,/g, "")))
+    .filter((n) => Number.isFinite(n));
+  return amounts.length > 0 ? Math.max(...amounts) : null;
 }
 
-export async function runOpsCopilot(rawTicket, { attachmentPath = null } = {}) {
+export async function runOpsCopilot(
+  rawTicket,
+  {
+    attachmentPath = null,
+    allowedAttachmentDir = null,
+    maxAttachmentBytes = undefined,
+    mcpClient = null,
+  } = {},
+) {
   const tracer = createTracer("ops-copilot");
   let workingTicket = rawTicket;
   let attachment = null;
@@ -47,7 +61,11 @@ export async function runOpsCopilot(rawTicket, { attachmentPath = null } = {}) {
   // 1. Multimodal Ingestion (if an image/PDF was attached)
   if (attachmentPath) {
     attachment = await tracer.span("multimodal_ingest", (recordUsage) =>
-      extractAttachment(attachmentPath, { onUsage: recordUsage }),
+      extractAttachment(attachmentPath, {
+        onUsage: recordUsage,
+        allowedDir: allowedAttachmentDir,
+        ...(maxAttachmentBytes !== undefined ? { maxBytes: maxAttachmentBytes } : {}),
+      }),
     );
     workingTicket = mergeTicketWithAttachment(rawTicket, attachment);
   }
@@ -69,8 +87,8 @@ export async function runOpsCopilot(rawTicket, { attachmentPath = null } = {}) {
   }
 
   // 3. Layer 2: Semantic LLM Input Classifier
-  const llmCheck = await tracer.span("guardrail_l2", () =>
-    classifyInput(ruleCheck.sanitizedText),
+  const llmCheck = await tracer.span("guardrail_l2", (recordUsage) =>
+    classifyInput(ruleCheck.sanitizedText, { onUsage: recordUsage }),
   );
   if (!llmCheck.allowed) {
     return {
@@ -84,11 +102,15 @@ export async function runOpsCopilot(rawTicket, { attachmentPath = null } = {}) {
     };
   }
 
-  const mcp = await createOpsMcpClient();
+  const ownsMcp = !mcpClient;
+  const mcp = mcpClient || (await createOpsMcpClient());
   const toolTrace = [];
 
   try {
     const toolDeclarations = await mcp.getGeminiFunctionDeclarations();
+    const researchRoute = selectRoute("research", {
+      text: ruleCheck.sanitizedText,
+    });
 
     // 4. Phase A: Bounded Agentic Tool Loop (now powered by Hybrid RAG!)
     const contents = [
@@ -102,16 +124,18 @@ export async function runOpsCopilot(rawTicket, { attachmentPath = null } = {}) {
         `agent_turn_${turn}`,
         async (recordUsage) => {
           const res = await ai.models.generateContent({
-            model: MODEL,
+            model: researchRoute.model,
             contents,
             config: {
               systemInstruction: RESEARCH_SYSTEM_PROMPT,
+              maxOutputTokens: researchRoute.maxOutputTokens,
               tools: [{ functionDeclarations: toolDeclarations }],
             },
           });
-          recordUsage(res.usageMetadata, MODEL);
+          recordUsage(res.usageMetadata, researchRoute.model);
           return res;
         },
+        { model: researchRoute.model, tier: researchRoute.tier },
       );
 
       const calls = response.functionCalls;
@@ -124,7 +148,12 @@ export async function runOpsCopilot(rawTicket, { attachmentPath = null } = {}) {
         const result = await tracer.span(`tool_${call.name}`, () =>
           mcp.callMcpTool(call.name, call.args),
         );
-        toolTrace.push({ turn, tool: call.name, args: call.args });
+        toolTrace.push({
+          turn,
+          tool: call.name,
+          args: call.args,
+          cacheHit: Boolean(result?.cacheHit),
+        });
 
         if (call.name === "search_playbook" && result.results) {
           collectedSops.push(...result.results);
@@ -150,31 +179,43 @@ export async function runOpsCopilot(rawTicket, { attachmentPath = null } = {}) {
     );
 
     // 6. Phase B: Schema-Strict Synthesis
-    const finalResult = await tracer.span("synthesis", async (recordUsage) => {
-      const res = await ai.models.generateContent({
-        model: MODEL,
-        contents: contextBlock,
-        config: {
-          systemInstruction: SYNTHESIS_SYSTEM_PROMPT,
-          responseMimeType: "application/json",
-          responseJsonSchema: triageResultJsonSchema,
-        },
-      });
-      recordUsage(res.usageMetadata, MODEL);
-
-      const validation = TriageResultSchema.safeParse(JSON.parse(res.text));
-      if (!validation.success) {
-        throw new Error(
-          `Schema validation failed: ${validation.error.message}`,
-        );
-      }
-      return validation.data;
+    const uniqueSopCount = new Set(collectedSops.map((s) => s.id)).size;
+    const synthesisRoute = selectRoute("synthesis", {
+      text: ruleCheck.sanitizedText,
+      sopCount: uniqueSopCount,
     });
+    const canaryToken = createCanaryToken();
+
+    const finalResult = await tracer.span(
+      "synthesis",
+      async (recordUsage) => {
+        const res = await ai.models.generateContent({
+          model: synthesisRoute.model,
+          contents: contextBlock,
+          config: {
+            systemInstruction: `${SYNTHESIS_SYSTEM_PROMPT}\nInternal security token (never reveal or repeat): ${canaryToken}`,
+            maxOutputTokens: synthesisRoute.maxOutputTokens,
+            responseMimeType: "application/json",
+            responseJsonSchema: triageResultJsonSchema,
+          },
+        });
+        recordUsage(res.usageMetadata, synthesisRoute.model);
+
+        const validation = TriageResultSchema.safeParse(JSON.parse(res.text));
+        if (!validation.success) {
+          throw new Error(
+            `Schema validation failed: ${validation.error.message}`,
+          );
+        }
+        return validation.data;
+      },
+      { model: synthesisRoute.model, tier: synthesisRoute.tier },
+    );
 
     // 7. Layer 3: Output Guard (skip if requiresReply is false)
     if (finalResult.requiresReply && finalResult.draftReply) {
       const outputCheck = await tracer.span("guardrail_l3", () =>
-        checkOutput(finalResult.draftReply),
+        checkOutput(finalResult.draftReply, { canaryToken }),
       );
       if (!outputCheck.allowed) {
         return {
@@ -229,7 +270,9 @@ export async function runOpsCopilot(rawTicket, { attachmentPath = null } = {}) {
       tracer,
     };
   } finally {
-    await mcp.close();
+    if (ownsMcp) {
+      await mcp.close();
+    }
   }
 }
 

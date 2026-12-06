@@ -2,10 +2,14 @@
   "name": "ops-copilot",
   "version": "1.0.0",
   "description": "",
-  "main": "index.js",
+  "main": "copilot.js",
   "type": "module",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "node --env-file=.env tests-mcp/run-firewall-tests.js && node --env-file=.env evals/run-hardening-evals.js",
+    "test:firewall": "node --env-file=.env tests-mcp/run-firewall-tests.js",
+    "test:hardening": "node --env-file=.env evals/run-hardening-evals.js",
+    "test:golden": "node --env-file=.env evals/run-evals.js",
+    "build:index": "node --env-file=.env rag.js build"
   },
   "keywords": [],
   "author": "",

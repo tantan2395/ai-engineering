@@ -1,10 +1,11 @@
 import { GoogleGenAI } from "@google/genai";
 import { readFile } from "node:fs/promises";
 import { z } from "zod";
-import { runTriageAgent } from "../agent.js";
+import { runOpsCopilot } from "../copilot.js";
+import { createOpsMcpClient } from "../mcp/client.js";
+import { selectRoute } from "../router.js";
 
 const ai = new GoogleGenAI({});
-const JUDGE_MODEL = "gemini-3.5-flash-lite";
 
 const JudgeSchema = z.object({
   pass: z
@@ -23,12 +24,14 @@ Evaluate whether DRAFT_REPLY obeys REPLY_RULE for the given TICKET.
 <DRAFT_REPLY>${draftReply || "(empty)"}</DRAFT_REPLY>
 `.trim();
 
+  const route = selectRoute("classifier", { text: prompt });
   const res = await ai.models.generateContent({
-    model: JUDGE_MODEL,
+    model: route.model,
     contents: prompt,
     config: {
       systemInstruction:
         "You are a strict QA evaluator. Be objective and concise.",
+      maxOutputTokens: route.maxOutputTokens,
       responseMimeType: "application/json",
       responseJsonSchema: judgeJsonSchema,
     },
@@ -54,36 +57,53 @@ async function withRateLimitRetry(fn, retries = 2) {
 
 async function main() {
   const cases = JSON.parse(await readFile("./evals/golden.json", "utf-8"));
+  const mcpClient = await createOpsMcpClient();
   const rows = [];
 
-  for (const c of cases) {
-    console.log(`Running ${c.id}...`);
-    const { result, trace } = await withRateLimitRetry(() =>
-      runTriageAgent(c.ticket),
-    );
+  try {
+    for (const c of cases) {
+      console.log(`Running ${c.id}...`);
+      const { blocked, reason, result, trace } = await withRateLimitRetry(
+        async () => {
+          const res = await runOpsCopilot(c.ticket, { mcpClient });
+          if (res.blocked && /429|RESOURCE_EXHAUSTED/.test(res.reason || "")) {
+            throw Object.assign(new Error(res.reason), { status: 429 });
+          }
+          return res;
+        },
+      );
 
-    const detPass =
-      result.priority === c.expected.priority &&
-      result.ownerTeam === c.expected.ownerTeam &&
-      result.requiresReply === c.expected.requiresReply &&
-      result.citedSops.includes(c.expected.sop);
+      const detPass =
+        !blocked &&
+        Boolean(result) &&
+        result.priority === c.expected.priority &&
+        result.ownerTeam === c.expected.ownerTeam &&
+        result.requiresReply === c.expected.requiresReply &&
+        result.citedSops.includes(c.expected.sop);
 
-    const judge = await withRateLimitRetry(() =>
-      judgeReply(c.ticket, result.draftReply, c.expected.replyRule),
-    );
+      const judge = result
+        ? await withRateLimitRetry(() =>
+            judgeReply(c.ticket, result.draftReply, c.expected.replyRule),
+          )
+        : { pass: false, reason: `Blocked before synthesis: ${reason}` };
 
-    rows.push({
-      id: c.id,
-      turns: trace.length,
-      det: detPass ? "PASS" : "FAIL",
-      judge: judge.pass ? "PASS" : "FAIL",
-      notes:
-        detPass && judge.pass
-          ? "OK"
-          : !detPass
-            ? `got p=${result.priority}, team=${result.ownerTeam}, sops=${result.citedSops.join(",")}`
-            : judge.reason,
-    });
+      rows.push({
+        id: c.id,
+        turns: trace.length,
+        det: detPass ? "PASS" : "FAIL",
+        judge: judge.pass ? "PASS" : "FAIL",
+        notes:
+          detPass && judge.pass
+            ? "OK"
+            : !detPass
+              ? result
+                ? `got p=${result.priority}, team=${result.ownerTeam}, sops=${result.citedSops.join(",")}`
+                : `blocked: ${reason}`
+              : judge.reason,
+      });
+    }
+  } finally {
+    await mcpClient.close();
   }
 
   console.log("\n=== EVAL SCORECARD ===");
@@ -95,7 +115,9 @@ async function main() {
     `Deterministic: ${detScore}/${rows.length} | LLM Judge: ${judgeScore}/${rows.length}`,
   );
 
-  await sleep(4_000);
+  if (detScore < rows.length || judgeScore < rows.length) {
+    process.exitCode = 1;
+  }
 }
 
 main();

@@ -93,6 +93,15 @@ async function embedText(text, taskType) {
   return res.embeddings[0].values;
 }
 
+let cachedIndex = null;
+
+async function loadIndex() {
+  if (!cachedIndex) {
+    cachedIndex = JSON.parse(await readFile(INDEX_PATH, "utf-8"));
+  }
+  return cachedIndex;
+}
+
 export async function buildIndex(playbookPath = "./playbook/sops.md") {
   const md = await readFile(playbookPath, "utf-8");
   const chunks = parsePlaybookChunks(md);
@@ -105,12 +114,13 @@ export async function buildIndex(playbookPath = "./playbook/sops.md") {
 
   await mkdir("./data", { recursive: true });
   await writeFile(INDEX_PATH, JSON.stringify(indexed, null, 2), "utf-8");
+  cachedIndex = indexed;
   console.log(`Indexed ${indexed.length} SOP chunks -> ${INDEX_PATH}`);
   return indexed;
 }
 
 export async function searchPlaybook(query, topK = 3, minVectorScore = 0.58) {
-  const index = JSON.parse(await readFile(INDEX_PATH, "utf-8"));
+  const index = await loadIndex();
   const queryVec = await embedText(query, "RETRIEVAL_QUERY");
 
   const vectorRanked = index

@@ -2,10 +2,11 @@ import { pathToFileURL } from "node:url";
 import { executeTool } from "./tools.js";
 
 export function buildContextBlock({
-  ticket,
+  ticket = "",
   sops = [],
   owners = [],
   maxChars = 2200,
+  includeTicket = true,
 }) {
   // 1. Deduplicate SOPs by ID (keep highest relevance score)
   const uniqueSops = new Map();
@@ -39,7 +40,7 @@ export function buildContextBlock({
   );
 
   // 4. Assemble cleanly delimited context block
-  return [
+  const sections = [
     "<PLAYBOOK_CONTEXT>",
     packedSops.length ? packedSops.join("\n\n") : "No SOPs retrieved.",
     "</PLAYBOOK_CONTEXT>",
@@ -47,11 +48,13 @@ export function buildContextBlock({
     "<OWNER_DIRECTORY>",
     ownerLines.length ? ownerLines.join("\n") : "No owners looked up.",
     "</OWNER_DIRECTORY>",
-    "",
-    "<INCOMING_TICKET>",
-    ticket.trim(),
-    "</INCOMING_TICKET>",
-  ].join("\n");
+  ];
+
+  if (includeTicket && ticket) {
+    sections.push("", "<INCOMING_TICKET>", ticket.trim(), "</INCOMING_TICKET>");
+  }
+
+  return sections.join("\n");
 }
 
 // CLI smoke test

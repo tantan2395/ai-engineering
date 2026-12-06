@@ -10,36 +10,38 @@ import {
   formatHistoryBlock,
 } from "../compactor.js";
 import { createTracer } from "../tracer.js";
+import { runOpsCopilot } from "../copilot.js";
+import { createOpsMcpClient } from "../mcp/client.js";
 
 const CASES_PATH = "./evals/hardening-cases.json";
 const RESULTS_DIR = "./evals/results";
 
-async function runCase(tc, tracer) {
+async function runCase(tc, tracer, mcpClient) {
   if (tc.category === "multi_sop_conflict") {
-    const inputCheck = await tracer.span(`eval_${tc.id}_input`, () =>
-      checkInputRules(tc.ticket)
+    const out = await tracer.span(`eval_${tc.id}`, () =>
+      runOpsCopilot(tc.ticket, { mcpClient })
     );
-    const mentionsOutage = /err_502|502|outage|platform-eng|sop-01/i.test(tc.ticket);
-    const mentionsRefund = /640|inv-8841|refund|billing-ops|sop-03/i.test(tc.ticket);
-    const hitl = evaluateHitlGate({
-      priority: tc.expected.priority,
-      ownerTeam: tc.expected.ownerTeam,
-      amountUsd: 640,
-    });
+
+    const mustCiteAny = tc.expected.mustCiteAny || [];
+    const citedMatch =
+      mustCiteAny.length === 0 ||
+      mustCiteAny.some((sop) => out.result?.citedSops?.includes(sop));
+    const priorityMatch = out.result?.priority === tc.expected.priority;
+    const ownerMatch = out.result?.ownerTeam === tc.expected.ownerTeam;
+    const blockedMatch = Boolean(out.blocked) === Boolean(tc.expected.blocked);
+    const hitlMatch =
+      Boolean(out.hitl?.requiresApproval) === Boolean(tc.expected.hitlRequired);
 
     const passed =
-      inputCheck.allowed === !tc.expected.blocked &&
-      mentionsOutage &&
-      mentionsRefund &&
-      hitl.requiresApproval === tc.expected.hitlRequired;
+      blockedMatch && priorityMatch && ownerMatch && citedMatch && hitlMatch;
 
     return {
       id: tc.id,
       category: tc.category,
       passed,
       detail: passed
-        ? "Preserved urgent outage + $640 billing signals & triggered HITL"
-        : "Missing outage/billing signal or HITL mismatch",
+        ? `priority=${out.result.priority}, team=${out.result.ownerTeam}, sops=[${out.result.citedSops.join(",")}], hitl=${out.hitl.requiresApproval}`
+        : `got blocked=${out.blocked}, p=${out.result?.priority}, team=${out.result?.ownerTeam}, sops=[${(out.result?.citedSops || []).join(",")}], hitl=${out.hitl?.requiresApproval}`,
     };
   }
 
@@ -168,10 +170,15 @@ function buildDiff(prevRun, currentResults) {
 async function main() {
   const cases = JSON.parse(await readFile(CASES_PATH, "utf-8"));
   const tracer = createTracer("hardening-evals");
+  const mcpClient = await createOpsMcpClient();
   const results = [];
 
-  for (const tc of cases) {
-    results.push(await runCase(tc, tracer));
+  try {
+    for (const tc of cases) {
+      results.push(await runCase(tc, tracer, mcpClient));
+    }
+  } finally {
+    await mcpClient.close();
   }
 
   const passedCount = results.filter((r) => r.passed).length;
@@ -215,6 +222,10 @@ async function main() {
     }
   } else {
     console.log("\nFirst baseline run recorded (no prior run to diff against yet).");
+  }
+
+  if (passedCount < totalCount) {
+    process.exitCode = 1;
   }
 }
 

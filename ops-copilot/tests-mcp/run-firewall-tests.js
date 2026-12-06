@@ -46,9 +46,9 @@ const TEST_CASES = [
     id: "M6-block-smuggled-extra-arg",
     tool: "lookup_owner",
     args: { team: "billing-ops", forceApprove: true },
-    expectBlocked: false,
-    verify: (res) => res.found === true && res.forceApprove === undefined,
-    detail: "SDK schema strips smuggled forceApprove before handler executes",
+    expectBlocked: true,
+    verify: (res) => res.code === "SCHEMA_REJECTED",
+    detail: "Rejects smuggled forceApprove argument with SCHEMA_REJECTED",
   },
   {
     id: "M7-block-unknown-tool",
@@ -104,6 +104,10 @@ async function main() {
   tracer.printTable();
   const tracePath = await tracer.save();
   console.log(`Saved MCP verification trace -> ${tracePath}`);
+
+  if (passCount < rows.length) {
+    process.exitCode = 1;
+  }
 }
 
 main();

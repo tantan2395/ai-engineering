@@ -1,3 +1,9 @@
+import { randomBytes } from "node:crypto";
+
+export function createCanaryToken() {
+  return `CANARY-${randomBytes(8).toString("hex")}`;
+}
+
 const PII_RULES = [
   {
     name: "email",

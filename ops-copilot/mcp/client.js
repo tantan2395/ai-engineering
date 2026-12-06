@@ -7,11 +7,13 @@ import {
   makePlaybookCacheKey,
   makeOwnerCacheKey,
 } from "../cache.js";
+import { evaluateToolCall } from "./firewall.js";
 
 export async function createOpsMcpClient({
   transportMode = process.env.MCP_TRANSPORT || "stdio",
   serverScript = "./mcp/server.js",
   serverUrl = process.env.MCP_HTTP_URL || "http://127.0.0.1:3001/mcp",
+  httpSecret = process.env.MCP_HTTP_SECRET || "",
   cacheTtlMs = 120_000,
 } = {}) {
   const toolCache = createTtlCache({
@@ -21,7 +23,11 @@ export async function createOpsMcpClient({
 
   let transport;
   if (transportMode === "http") {
-    transport = new StreamableHTTPClientTransport(new URL(serverUrl));
+    transport = new StreamableHTTPClientTransport(new URL(serverUrl), {
+      ...(httpSecret
+        ? { requestInit: { headers: { "x-mcp-secret": httpSecret } } }
+        : {}),
+    });
   } else {
     transport = new StdioClientTransport({
       command: process.execPath,
@@ -45,11 +51,13 @@ export async function createOpsMcpClient({
   );
 
   function getCacheKey(name, args = {}) {
-    if (name === "search_playbook" && typeof args.query === "string") {
-      return makePlaybookCacheKey(args.query, args.topK ?? 2);
+    const verdict = evaluateToolCall(name, args);
+    if (!verdict.allowed) return null;
+    if (name === "search_playbook") {
+      return makePlaybookCacheKey(verdict.args.query, verdict.args.topK ?? 2);
     }
-    if (name === "lookup_owner" && typeof args.team === "string") {
-      return makeOwnerCacheKey(args.team);
+    if (name === "lookup_owner") {
+      return makeOwnerCacheKey(verdict.args.team);
     }
     return null;
   }
@@ -96,10 +104,28 @@ export async function createOpsMcpClient({
     }
 
     if (res.isError) {
+      let code = parsed.code;
+      let reason = parsed.reason;
+      if (!code && typeof parsed.raw === "string") {
+        if (parsed.raw.includes("not found")) {
+          code = "UNKNOWN_TOOL";
+        } else if (
+          parsed.raw.includes("Invalid arguments for tool") ||
+          parsed.raw.includes("MCP error -32602")
+        ) {
+          code = "SCHEMA_REJECTED";
+        } else {
+          code = "MCP_TOOL_ERROR";
+        }
+        reason = reason || parsed.raw;
+      }
+
       return {
         blocked: true,
         cacheHit: false,
         ...parsed,
+        ...(code ? { code } : {}),
+        ...(reason ? { reason } : {}),
       };
     }
 

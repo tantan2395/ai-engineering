@@ -6,6 +6,7 @@ import { createTracer } from "./tracer.js";
 import { extractAttachment, mergeTicketWithAttachment } from "./ingest.js";
 import { checkInputRules } from "./guardrails/input-rules.js";
 import { classifyInput } from "./guardrails/input-classifier.js";
+import { createCanaryToken } from "./guardrails/output-guard.js";
 import { createOpsMcpClient } from "./mcp/client.js";
 import { buildContextBlock } from "./context.js";
 import {
@@ -20,9 +21,9 @@ import {
   formatHistoryBlock,
 } from "./compactor.js";
 import { streamSupportReply } from "./stream.js";
+import { selectRoute } from "./router.js";
 
 const ai = new GoogleGenAI({});
-const MODEL = "gemini-3.5-flash-lite";
 const MAX_TURNS = 3;
 
 const RESEARCH_SYSTEM_PROMPT = `
@@ -40,6 +41,8 @@ async function handleTurn({
   attachmentPath,
   convState,
   tracer,
+  mcpClient = null,
+  canaryToken = null,
 }) {
   let profile = await loadMemory(userId);
   let workingMessage = rawMessage;
@@ -63,8 +66,8 @@ async function handleTurn({
   }
 
   // 3. Layer 2: Semantic LLM Input Classifier
-  const llmCheck = await tracer.span("guardrail_l2", () =>
-    classifyInput(ruleCheck.sanitizedText),
+  const llmCheck = await tracer.span("guardrail_l2", (recordUsage) =>
+    classifyInput(ruleCheck.sanitizedText, { onUsage: recordUsage }),
   );
   if (!llmCheck.allowed) {
     const blockedMsg = `Blocked (${llmCheck.reason}).`;
@@ -88,10 +91,12 @@ async function handleTurn({
     "</USER_MESSAGE>",
   ].join("\n");
 
-  const mcp = await createOpsMcpClient();
+  const ownsMcp = !mcpClient;
+  const mcp = mcpClient || (await createOpsMcpClient());
 
   try {
     const toolDeclarations = await mcp.getGeminiFunctionDeclarations();
+    const researchRoute = selectRoute("research", { text: cleanMessage });
 
     const contents = [{ role: "user", parts: [{ text: researchPrompt }] }];
     const collectedSops = [];
@@ -102,16 +107,18 @@ async function handleTurn({
         `agent_turn_${turn}`,
         async (recordUsage) => {
           const out = await ai.models.generateContent({
-            model: MODEL,
+            model: researchRoute.model,
             contents,
             config: {
               systemInstruction: RESEARCH_SYSTEM_PROMPT,
+              maxOutputTokens: researchRoute.maxOutputTokens,
               tools: [{ functionDeclarations: toolDeclarations }],
             },
           });
-          recordUsage(out.usageMetadata, MODEL);
+          recordUsage(out.usageMetadata, researchRoute.model);
           return out;
         },
+        { model: researchRoute.model, tier: researchRoute.tier },
       );
 
       const calls = res.functionCalls;
@@ -138,12 +145,6 @@ async function handleTurn({
     }
 
     // 5. Context Programming + Live Streaming Reply
-    const baseContext = buildContextBlock({
-      ticket: cleanMessage,
-      sops: collectedSops,
-      owners: collectedOwners,
-    });
-
     const contextSections = [
       memoryBlock,
       "",
@@ -155,32 +156,50 @@ async function handleTurn({
     ];
 
     if (collectedSops.length > 0 || collectedOwners.length > 0) {
-      const baseContext = buildContextBlock({
-        ticket: cleanMessage,
+      const retrievedContext = buildContextBlock({
         sops: collectedSops,
         owners: collectedOwners,
+        includeTicket: false,
       });
-      contextSections.splice(4, 0, "", baseContext);
+      contextSections.splice(4, 0, "", retrievedContext);
     }
 
     const fullStreamContext = contextSections.join("\n");
-
-    process.stdout.write("Assistant: ");
-    const streamRes = await tracer.span("stream_reply", async (recordUsage) => {
-      const out = await streamSupportReply(fullStreamContext, {
-        onToken: (token) => process.stdout.write(token),
-        onUsage: recordUsage,
-      });
-      return out;
+    const uniqueSopCount = new Set(collectedSops.map((s) => s.id)).size;
+    const streamRoute = selectRoute("synthesis", {
+      text: cleanMessage,
+      sopCount: uniqueSopCount,
     });
-    process.stdout.write("\n");
-    console.log(
-      `[ttft: ${streamRes.ttftMs}ms | total: ${streamRes.totalMs}ms | flags: ${streamRes.flags.join(",") || "none"}]\n`,
+
+    const streamRes = await tracer.span(
+      "stream_reply",
+      async (recordUsage) => {
+        const out = await streamSupportReply(fullStreamContext, {
+          onToken: (token) => process.stdout.write(token),
+          onUsage: recordUsage,
+          canaryToken,
+          model: streamRoute.model,
+          maxOutputTokens: streamRoute.maxOutputTokens,
+          ticketText: cleanMessage,
+          sopCount: uniqueSopCount,
+        });
+        return out;
+      },
+      { model: streamRoute.model, tier: streamRoute.tier },
     );
 
     const finalReply = streamRes.blocked
       ? "I couldn't complete that response safely. Please rephrase your request."
       : streamRes.text;
+
+    if (streamRes.blocked) {
+      console.log(`Assistant: ${finalReply}`);
+    } else {
+      process.stdout.write("\n");
+    }
+    console.log(
+      `[ttft: ${streamRes.ttftMs}ms | total: ${streamRes.totalMs}ms | flags: ${streamRes.flags.join(",") || "none"}]\n`,
+    );
 
     // 6. Update Short-Term History + Auto-Compact + Update Long-Term Memory
     appendTurn(convState, "user", cleanMessage);
@@ -209,7 +228,9 @@ async function handleTurn({
 
     return { reply: finalReply, profile };
   } finally {
-    await mcp.close();
+    if (ownsMcp) {
+      await mcp.close();
+    }
   }
 }
 
@@ -220,9 +241,15 @@ async function main() {
 
   const tracer = createTracer(`chat-${userId}`);
   const convState = createConversationState();
+  const canaryToken = createCanaryToken();
+  const mcpClient = await createOpsMcpClient();
   let profile = await loadMemory(userId);
 
   const rl = readline.createInterface({ input, output });
+  let rlClosed = false;
+  rl.on("close", () => {
+    rlClosed = true;
+  });
 
   console.log(`=== ops-copilot v2 Chat (user: ${userId}) ===`);
   console.log(
@@ -233,8 +260,15 @@ async function main() {
   );
 
   try {
-    while (true) {
-      const line = (await rl.question("You: ")).trim();
+    while (!rlClosed) {
+      let rawLine;
+      try {
+        rawLine = await rl.question("You: ");
+      } catch (err) {
+        if (err?.code === "ERR_USE_AFTER_CLOSE") break;
+        throw err;
+      }
+      const line = rawLine.trim();
       if (!line) continue;
 
       if (line === "/exit" || line === "/quit") break;
@@ -270,11 +304,14 @@ async function main() {
         attachmentPath,
         convState,
         tracer,
+        mcpClient,
+        canaryToken,
       });
       profile = out.profile;
     }
   } finally {
     rl.close();
+    await mcpClient.close();
     tracer.printTable();
     const saved = await tracer.save();
     console.log(`Saved session trace -> ${saved}`);

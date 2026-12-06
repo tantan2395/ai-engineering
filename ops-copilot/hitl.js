@@ -46,10 +46,14 @@ export function evaluateHitlGate({
     reasons.push("urgent_priority_escalation");
   }
 
-  if (ownerTeam === "security-ops" || ownerTeam === "billing-ops") {
-    if (typeof amountUsd === "number" && amountUsd > REFUND_THRESHOLD_USD) {
-      reasons.push(`sensitive_team_high_value (${ownerTeam})`);
-    }
+  if (ownerTeam === "security-ops") {
+    reasons.push(`sensitive_team_escalation (${ownerTeam})`);
+  } else if (
+    ownerTeam === "billing-ops" &&
+    typeof amountUsd === "number" &&
+    amountUsd > REFUND_THRESHOLD_USD
+  ) {
+    reasons.push(`sensitive_team_high_value (${ownerTeam})`);
   }
 
   return {
@@ -93,8 +97,22 @@ export async function createApprovalCheckpoint({
   return record;
 }
 
+const SAFE_REQUEST_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
+
+function resolveApprovalPath(requestId) {
+  if (typeof requestId !== "string" || !SAFE_REQUEST_ID_RE.test(requestId)) {
+    throw new Error(`Invalid requestId "${requestId}"`);
+  }
+  const base = path.resolve(APPROVALS_DIR);
+  const resolved = path.resolve(base, `${requestId}.json`);
+  if (!resolved.startsWith(base + path.sep)) {
+    throw new Error(`Invalid approval path for requestId "${requestId}"`);
+  }
+  return resolved;
+}
+
 export async function getApprovalRecord(requestId) {
-  const filePath = path.join(APPROVALS_DIR, `${requestId}.json`);
+  const filePath = resolveApprovalPath(requestId);
   const raw = JSON.parse(await readFile(filePath, "utf-8"));
   return ApprovalRecordSchema.parse(raw);
 }
@@ -117,7 +135,7 @@ export async function decideApproval(
     decisionNote: note,
   });
 
-  const filePath = path.join(APPROVALS_DIR, `${requestId}.json`);
+  const filePath = resolveApprovalPath(requestId);
   await writeFile(filePath, JSON.stringify(updated, null, 2), "utf-8");
   return updated;
 }

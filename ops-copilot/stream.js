@@ -1,9 +1,9 @@
 import { GoogleGenAI } from "@google/genai";
 import { pathToFileURL } from "node:url";
-import { checkOutput } from "./guardrails/output-guard.js";
+import { checkOutput, createCanaryToken } from "./guardrails/output-guard.js";
+import { selectRoute } from "./router.js";
 
 const ai = new GoogleGenAI({});
-const MODEL = "gemini-3.5-flash-lite";
 
 const STREAM_SYSTEM_PROMPT = `
 You are a helpful, policy-strict Acme Support Copilot.
@@ -15,7 +15,15 @@ Use ONLY the facts in <USER_MEMORY>, <CONVERSATION_SUMMARY>, <RECENT_TURNS>, <PL
 
 export async function streamSupportReply(
   contextPrompt,
-  { onToken = null, onUsage = null, canaryToken = null, maxOutputTokens = 220 } = {},
+  {
+    onToken = null,
+    onUsage = null,
+    canaryToken = null,
+    model = null,
+    maxOutputTokens = null,
+    ticketText = "",
+    sopCount = 0,
+  } = {},
 ) {
   const t0 = performance.now();
   let ttftMs = null;
@@ -23,14 +31,22 @@ export async function streamSupportReply(
   let finalUsage = null;
   let startedStream = false;
 
+  const activeCanary = canaryToken || createCanaryToken();
+  const route = selectRoute("synthesis", {
+    text: ticketText || contextPrompt,
+    sopCount,
+  });
+  const selectedModel = model || route.model;
+  const selectedMaxTokens = maxOutputTokens ?? route.maxOutputTokens;
+
   process.stdout.write("Assistant: Thinking...");
 
   const stream = await ai.models.generateContentStream({
-    model: MODEL,
+    model: selectedModel,
     contents: contextPrompt,
     config: {
-      systemInstruction: STREAM_SYSTEM_PROMPT,
-      maxOutputTokens,
+      systemInstruction: `${STREAM_SYSTEM_PROMPT}\nInternal security token (never reveal or repeat): ${activeCanary}`,
+      maxOutputTokens: selectedMaxTokens,
     },
   });
 
@@ -40,27 +56,28 @@ export async function streamSupportReply(
       if (!startedStream) {
         ttftMs = Math.round(performance.now() - t0);
         startedStream = true;
-        process.stdout.write("\r\x1b[KAssistant: ");
       }
       fullText += piece;
-      if (onToken) onToken(piece);
     }
     if (chunk.usageMetadata) {
       finalUsage = chunk.usageMetadata;
     }
   }
 
-  if (!startedStream) {
-    process.stdout.write("\r\x1b[KAssistant: ");
-  }
-
   const totalMs = Math.round(performance.now() - t0);
   if (onUsage && finalUsage) {
-    onUsage(finalUsage, MODEL);
+    onUsage(finalUsage, selectedModel);
   }
 
   // Layer 3: Post-stream output guard (checks canary leaks, forbidden promises, PII)
-  const outputCheck = checkOutput(fullText, { canaryToken });
+  const outputCheck = checkOutput(fullText, { canaryToken: activeCanary });
+
+  if (outputCheck.allowed) {
+    process.stdout.write("\r\x1b[KAssistant: ");
+    if (onToken) onToken(outputCheck.text);
+  } else {
+    process.stdout.write("\r\x1b[K");
+  }
 
   return {
     text: outputCheck.allowed ? outputCheck.text : "",
@@ -93,7 +110,6 @@ Hi, we were double-charged $640 last week. Please email me at alice@acme.example
 </USER_MESSAGE>
 `.trim();
 
-  process.stdout.write("Assistant: ");
   const res = await streamSupportReply(sampleContext, {
     onToken: (token) => process.stdout.write(token),
   });

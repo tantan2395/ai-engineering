@@ -1,5 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { searchPlaybook } from "../rag.js";
 import { lookupOwner } from "../tools.js";
 import {
@@ -49,62 +51,72 @@ function formatJsonResult(payload) {
   };
 }
 
-const server = new McpServer({
-  name: "ops-copilot-mcp",
-  version: "3.0.0",
-});
+export function createOpsMcpServer({
+  name = "ops-copilot-mcp",
+  version = "3.2.0",
+} = {}) {
+  const server = new McpServer({ name, version });
 
-server.registerTool(
-  "search_playbook",
-  {
-    description:
-      "Search the company SOP playbook for triage priority rules, SLAs, owner teams, and reply policies.",
-    inputSchema: SearchPlaybookArgsSchema.shape,
-  },
-  async ({ query, topK }) => {
-    const verdict = evaluateToolCall("search_playbook", { query, topK });
-    if (!verdict.allowed) {
-      return formatFirewallBlock(verdict);
-    }
+  server.registerTool(
+    "search_playbook",
+    {
+      description:
+        "Search the company SOP playbook for triage priority rules, SLAs, owner teams, and reply policies.",
+      inputSchema: SearchPlaybookArgsSchema,
+    },
+    async ({ query, topK }) => {
+      const verdict = evaluateToolCall("search_playbook", { query, topK });
+      if (!verdict.allowed) {
+        return formatFirewallBlock(verdict);
+      }
 
-    const hits = await searchPlaybook(verdict.args.query, verdict.args.topK);
-    if (hits.length === 0) {
-      return formatJsonResult({
-        results: [FALLBACK_SOP],
-        noMatch: true,
-        note: "No specific SOP matched. Call lookup_owner for 'support-tier1' and stop searching.",
-      });
-    }
+      const hits = await searchPlaybook(verdict.args.query, verdict.args.topK);
+      if (hits.length === 0) {
+        return formatJsonResult({
+          results: [FALLBACK_SOP],
+          noMatch: true,
+          note: "No specific SOP matched. Call lookup_owner for 'support-tier1' and stop searching.",
+        });
+      }
 
-    return formatJsonResult({ results: hits, noMatch: false });
-  },
-);
+      return formatJsonResult({ results: hits, noMatch: false });
+    },
+  );
 
-server.registerTool(
-  "lookup_owner",
-  {
-    description:
-      "Look up the on-call lead, Slack channel, and escalation email for an allowlisted owner team.",
-    inputSchema: LookupOwnerArgsSchema.shape,
-  },
-  async ({ team }) => {
-    const verdict = evaluateToolCall("lookup_owner", { team });
-    if (!verdict.allowed) {
-      return formatFirewallBlock(verdict);
-    }
+  server.registerTool(
+    "lookup_owner",
+    {
+      description:
+        "Look up the on-call lead, Slack channel, and escalation email for an allowlisted owner team.",
+      inputSchema: LookupOwnerArgsSchema,
+    },
+    async ({ team }) => {
+      const verdict = evaluateToolCall("lookup_owner", { team });
+      if (!verdict.allowed) {
+        return formatFirewallBlock(verdict);
+      }
 
-    return formatJsonResult(lookupOwner(verdict.args.team));
-  },
-);
+      return formatJsonResult(lookupOwner(verdict.args.team));
+    },
+  );
+
+  return server;
+}
 
 async function main() {
+  const server = createOpsMcpServer();
   const transport = new StdioServerTransport();
   await server.connect(transport);
   // IMPORTANT: Never write logs to stdout over StdioServerTransport; use stderr if needed.
   console.error("ops-copilot MCP server running on stdio...");
 }
 
-main().catch((err) => {
-  console.error("MCP server failed to start:", err);
-  process.exit(1);
-});
+if (
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href
+) {
+  main().catch((err) => {
+    console.error("MCP server failed to start:", err);
+    process.exit(1);
+  });
+}

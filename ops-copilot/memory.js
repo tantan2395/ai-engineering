@@ -1,11 +1,13 @@
 import { GoogleGenAI } from "@google/genai";
 import { z } from "zod";
 import { readFile, writeFile, mkdir } from "node:fs/promises";
+import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { selectRoute } from "./router.js";
 
 const ai = new GoogleGenAI({});
-const MEMORY_DIR = "./memory";
+const MEMORY_DIR = path.resolve("./memory");
+const SAFE_USER_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 const MAX_LIST_ITEMS = 5;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -93,8 +95,23 @@ export function pruneExpiredMemory(profile, nowMs = Date.now()) {
   };
 }
 
+function resolveMemoryPath(userId) {
+  if (
+    typeof userId !== "string" ||
+    userId.includes("..") ||
+    !SAFE_USER_ID_RE.test(userId)
+  ) {
+    throw new Error(`Invalid userId "${userId}"`);
+  }
+  const resolved = path.resolve(MEMORY_DIR, `${userId}.json`);
+  if (!resolved.startsWith(MEMORY_DIR + path.sep)) {
+    throw new Error(`Invalid memory path for userId "${userId}"`);
+  }
+  return resolved;
+}
+
 export async function loadMemory(userId, { nowMs = Date.now() } = {}) {
-  const filePath = `${MEMORY_DIR}/${userId}.json`;
+  const filePath = resolveMemoryPath(userId);
   try {
     const raw = JSON.parse(await readFile(filePath, "utf-8"));
     const pruned = pruneExpiredMemory(raw, nowMs);
@@ -109,7 +126,7 @@ export async function loadMemory(userId, { nowMs = Date.now() } = {}) {
 
 export async function saveMemory(profile) {
   await mkdir(MEMORY_DIR, { recursive: true });
-  const filePath = `${MEMORY_DIR}/${profile.userId}.json`;
+  const filePath = resolveMemoryPath(profile.userId);
   await writeFile(filePath, JSON.stringify(profile, null, 2), "utf-8");
   return profile;
 }
@@ -175,9 +192,18 @@ export function applyMemoryPatch(
   });
 }
 
-export async function updateMemoryFromTurn(userId, userText, assistantText, tracer = null) {
+export async function updateMemoryFromTurn(
+  userId,
+  userText,
+  assistantText,
+  tracerOrOpts = null,
+) {
   const current = await loadMemory(userId);
   const route = selectRoute("memory", { text: userText });
+
+  const isTracer = typeof tracerOrOpts?.span === "function";
+  const tracer = isTracer ? tracerOrOpts : tracerOrOpts?.tracer ?? null;
+  const onUsage = !isTracer ? tracerOrOpts?.onUsage ?? null : null;
 
   const extract = async (recordUsage) => {
     const res = await ai.models.generateContent({
@@ -197,7 +223,7 @@ export async function updateMemoryFromTurn(userId, userText, assistantText, trac
 
   const patch = tracer
     ? await tracer.span("memory_extract", extract, { model: route.model })
-    : await extract(null);
+    : await extract(onUsage);
 
   const updated = applyMemoryPatch(current, patch);
   return saveMemory(updated);

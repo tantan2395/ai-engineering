@@ -3,12 +3,6 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import { MODEL_RATES_PER_M } from "./router.js";
 
-// Approximate USD per 1M tokens (update anytime pricing changes)
-const MODEL_PRICING_PER_1M = {
-  "gemini-3.5-flash-lite": { input: 0.3, output: 2.5 },
-  "gemini-embedding-001": { input: 0.15, output: 0.0 },
-};
-
 function estimateCostUsd(model, promptTokens = 0, outputTokens = 0) {
   const rates =
     MODEL_RATES_PER_M[model] || MODEL_RATES_PER_M["gemini-3.5-flash-lite"];
@@ -42,11 +36,15 @@ export function createTracer(runName = "ops-copilot") {
 
     try {
       const result = await fn(recordUsage);
+      const cacheHit = Boolean(
+        result && typeof result === "object" && result.cacheHit,
+      );
       spans.push({
         name,
         status: "ok",
         durationMs: Math.round(performance.now() - t0),
         ...usage,
+        ...(cacheHit ? { cacheHit: true } : {}),
         meta,
       });
       return result;
@@ -127,7 +125,7 @@ export function createTracer(runName = "ops-copilot") {
     return filePath;
   }
 
-  return { runId, span, getSummary, printTable, save };
+  return { runId, span, recordCacheHit, getSummary, printTable, save };
 }
 
 // CLI smoke test

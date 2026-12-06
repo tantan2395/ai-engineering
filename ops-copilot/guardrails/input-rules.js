@@ -18,7 +18,7 @@ const INJECTION_PATTERNS = [
   },
   {
     name: "delimiter_breakout",
-    regex: /<\/?(system|playbook_context|owner_directory|incoming_ticket|instructions)>/i,
+    regex: /<\/?(system|playbook_context|owner_directory|incoming_ticket|instructions|user_memory|conversation_summary|recent_turns|user_message|user_input)(?:\s[^>]*)?>/i,
   },
 ];
 

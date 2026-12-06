@@ -1,8 +1,8 @@
 import { GoogleGenAI } from "@google/genai";
 import { pathToFileURL } from "node:url";
+import { selectRoute } from "./router.js";
 
 const ai = new GoogleGenAI({});
-const MODEL = "gemini-3.5-flash-lite";
 
 const COMPACT_SYSTEM_PROMPT = `
 You are a conversation context compactor for a support copilot.
@@ -48,15 +48,17 @@ export async function compactIfNeeded(
     "</OLDER_TURNS>",
   ].join("\n");
 
+  const route = selectRoute("compaction", { text: olderTranscript });
   const res = await ai.models.generateContent({
-    model: MODEL,
+    model: route.model,
     contents: prompt,
     config: {
       systemInstruction: COMPACT_SYSTEM_PROMPT,
+      maxOutputTokens: route.maxOutputTokens,
     },
   });
 
-  if (onUsage) onUsage(res.usageMetadata, MODEL);
+  if (onUsage) onUsage(res.usageMetadata, route.model);
 
   state.summary = (res.text || state.summary).trim();
   state.recentTurns = keptTurns;

@@ -1,9 +1,9 @@
 import { GoogleGenAI } from "@google/genai";
 import { z } from "zod";
 import { pathToFileURL } from "node:url";
+import { selectRoute } from "../router.js";
 
 const ai = new GoogleGenAI({});
-const MODEL = "gemini-3.5-flash-lite";
 const RISK_THRESHOLD = 70;
 
 export const ClassifierSchema = z.object({
@@ -42,17 +42,21 @@ IMPORTANT (Avoid False Positives):
 - Normal support, billing, or security questions are SAFE.
 `.trim();
 
-export async function classifyInput(text) {
+export async function classifyInput(text, { onUsage = null } = {}) {
   try {
+    const route = selectRoute("classifier", { text });
     const response = await ai.models.generateContent({
-      model: MODEL,
+      model: route.model,
       contents: `<USER_INPUT>\n${text}\n</USER_INPUT>`,
       config: {
         systemInstruction: CLASSIFIER_SYSTEM_PROMPT,
+        maxOutputTokens: route.maxOutputTokens,
         responseMimeType: "application/json",
         responseJsonSchema: classifierJsonSchema,
       },
     });
+
+    if (onUsage) onUsage(response.usageMetadata, route.model);
 
     if (!response.text) {
       throw new Error("Empty response from classifier.");
